@@ -1,0 +1,28 @@
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: wordpress-tls-cert
+spec:
+  secretName: wordpress-tls-secret
+  duration: 2160h # 90d
+  renewBefore: 360h # 15d
+  subject:
+    organizations:
+      - CP2422
+  # This domain variable will automatically be set by prekustomize.sh
+  commonName: ${DOMAIN}
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  usages:
+    - server auth
+  # At least one of a DNS Name, URI, or IP address is required.
+  dnsNames:
+    # This domain variable will automatically be set by prekustomize.sh
+    - ${DOMAIN}
+  # Issuer references are always required.
+  issuerRef:
+    name: cp2422-ca-issuer
+    kind: Issuer
+

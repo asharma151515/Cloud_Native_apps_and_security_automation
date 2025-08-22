@@ -1,0 +1,290 @@
+# Only run this job if it's not being run by steve (for now)
+# This is just something Steve uses when testing this project as a user other than himself
+workflow:
+  rules:
+    - if: $GITLAB_USER_LOGIN != "steve"
+
+# List of stages for jobs, and their order of execution
+stages:
+  - setup
+  - security
+  - deploy
+  - test
+
+#
+# Update these when you want your deployment to pick up different app/db versions
+# They must already be built and in your wordpress/database project registry
+#
+variables:
+  #
+  # These variables define which image versions are used for wordpress and MySQL
+  # NOTE: Changing versions AFTER deploying may break your deployment, for example
+  # if an upgrade fails, or you try to downgrade (which isn't always possible)
+  # Sometimes, returning to the previous verion, or a newer version, recovers things.
+  # Worst case: stop and redeploy your environment in GitLab to create a whole new deployment
+  #
+  WORDPRESS_VERSION: 6.3.2-php8.1
+  MYSQL_VERSION: 8.0.29
+
+  #
+  # Don't change these variables as they're necessary to interact with the Kubernetes cluster properly
+  #
+  KUBE_NAMESPACE: ${CI_PROJECT_ROOT_NAMESPACE}--${GITLAB_USER_LOGIN} 
+  KUBE_CONTEXT: ${CI_PROJECT_ROOT_NAMESPACE}/cluster-management:${CI_PROJECT_ROOT_NAMESPACE}--${GITLAB_USER_LOGIN}
+  DOMAIN: ${KUBE_NAMESPACE}.k3s.bcyber.online
+
+#
+# Ensure that the project is in a location we expect for the assignment
+#
+# DO NOT EDIT THIS - Seek assistance if this job fails!
+#
+precheck-namespace:
+  stage: setup
+  image: ${CI_REGISTRY}/cp2422/cluster-management/k8s-deployer:latest
+  script: |
+    echo "$GITLAB_USER_LOGIN == $CI_PROJECT_NAMESPACE"
+    echo "Your username is $GITLAB_USER_LOGIN and this project's path is $CI_PROJECT_PATH
+    Your project is expected to be found in the namespace:
+      'cp2422/20XXspYYjcuX/${GITLAB_USER_LOGIN}/blog-webapp'
+    Checking now..."
+    if echo "$CI_PROJECT_PATH" | grep -qE "^cp2422/20[0-9]{2}(sp|tr)[0-9]{1,2}jcu[bcts]/${GITLAB_USER_LOGIN}/blog-webapp$"; then
+      echo "Looks good!"
+    else
+      echo "It doesn't look like your project is in the expected place."
+      exit 1
+    fi
+    echo "Additionally, your project should be private, or else you could be enabling plagiarism."
+    if [ "$CI_PROJECT_VISIBILITY" == "private" ]; then
+      echo "Project is private. OK"
+    else
+      echo "Project is marked ${CI_PROJECT_VISIBILITY}, not private. Please fix!"
+      exit 1
+    fi
+
+#
+# Hidden job to simplify K8S setup
+#
+# It contains common before_script contents used by other jobs, to reduce copy/pasting
+#
+.kube_setup:
+  before_script:
+    - kubectl config use-context "${KUBE_CONTEXT}"
+    - kubectl config set-context --current --namespace=${KUBE_NAMESPACE}
+
+
+#
+# This job deploys your wordpress/MySQL images into Kubernetes
+#
+deploy:
+  extends: .kube_setup
+  stage: deploy
+  needs: [precheck-namespace]
+  image:
+    name: ${CI_REGISTRY}/cp2422/cluster-management/k8s-deployer:latest
+  variables:
+    # Control how long to wait post-deployment to see if it looks like it worked
+    READY_WAIT: 180s
+  #
+  # Automatically create an environment for this deployment, based on the namespace for simplicity
+  # In this assignment you only have one environment, rather than testing/staging/production,
+  # but that's not a problem.
+  #
+  environment:
+    name: ${KUBE_NAMESPACE}
+    url: http://${DOMAIN}
+    on_stop: undeploy
+  script:
+    - echo "Deploying Wordpress/MySQL..."
+    #
+    # The below script, prekustomize, does some variable substitution in some files before running kubectl/kustomize
+    # You may want to take a look at it!
+    #
+    - ./prekustomize.sh
+    #
+    # This applies, via kustomize, your application configuration into Kubernetes
+    #
+    - kubectl apply -k ./
+    #
+    # kubectl wait will hold the job until your deployments are ready, or $READY_WAIT has passed
+    #
+    - echo "Done, waiting for deployments in this namespace for up to $READY_WAIT"
+    - |
+      kubectl wait \
+        --for=condition=available \
+        --timeout=$READY_WAIT \
+        $(kubectl get deployments -o custom-columns=:metadata.name --no-headers | xargs -I{} echo "deployment/{}")
+
+#
+# Undeploy your environment
+#
+# You can run this to DESTROY your pods, all files and databases, so you can cleanly redeploy.
+# You don't usually need to do this unless something majorly broke (like a bad image upgrade).
+# So don't write anything too important into your blog, in case you end up having to delete it.
+#
+# This can be run by hand, or by clicking "stop" in the envrionment settings, located in a few
+# places within GitLab.
+undeploy:
+  stage: deploy
+  # Only run manually (person or environment-stop)
+  when: manual
+  extends: .kube_setup
+  image:
+    name: ${CI_REGISTRY}/cp2422/cluster-management/k8s-deployer:latest
+  environment:
+    # Must match the deployed environment name
+    name: ${KUBE_NAMESPACE}
+    action: stop
+  script:
+    #
+    # This script tries to get all resources (it won't have permission for all of them)
+    # and then delete them, except for a few that are filtered out via the grep command
+    # DO NOT CHANGE THIS SCRIPT!
+    #
+    - echo "Deleting components that we have permission to delete"
+    - |
+      kubectl api-resources --verbs=list --namespaced -o name \
+        | xargs -n 1 kubectl get --show-kind --ignore-not-found -n ${KUBE_NAMESPACE} -o name \
+        | grep -Ev "^(configmap/kube-root-ca\.crt|limitrange/.*|.*gitlab-agent.*|replicaset\.apps/.*|resourcequota/.*|secret/${KUBE_NAMESPACE}-token|secret/.*helm.*|serviceaccount/.*|rolebinding.*)$" \
+        | xargs kubectl delete -n ${KUBE_NAMESPACE}
+
+#
+# Checkov is a static analysis tool that looks for insecure or unwise kubernetes declarations
+#
+# It's advice requires some knowledge to apply though, as it will complain about a lot of things
+# and not all of its advice is worth following...
+#
+static_test:
+  stage: test
+  needs: ['deploy']
+  image: ${CI_REGISTRY}/cp2422/cluster-management/checkov:latest
+  script:
+    - ./prekustomize.sh
+    - checkov --directory .
+  allow_failure: true
+
+#
+# This job will check the wpscan API to see if the version number we chose above has known vulnerabilities
+# It won't work unless you register at https://wpscan.com/ and get an API token.
+# It's recommended you set the token value through Settings -> CI/CD in GitLab and avoid hard-coding it!
+#
+wp_version_check:
+  stage: security
+  needs: [precheck-namespace]
+  image: ${CI_DEPENDENCY_PROXY_GROUP_IMAGE_PREFIX}/arm64v8/alpine:latest
+  before_script:
+    - apk add jq
+  script:
+    - if [ -z ${WPSCAN_TOKEN+x} ]; then echo "WPSCAN_TOKEN not set yet. You need to set it in your project's Settings -> CI/CD -> Variables first!"; exit 255; fi
+    - export WPVER=$(echo ${WORDPRESS_VERSION} | cut -d- -f1 | sed -e 's/\.//g' -e 's/0\+$//g')
+    - echo "Checking WP version ${WORDPRESS_VERSION} as '${WPVER}'"
+    - 'wget -O - --header "Authorization: Token token=${WPSCAN_TOKEN}" https://wpscan.com/api/v3/wordpresses/${WPVER} | jq > wordpress-vulnerability-report.json'
+    - jq '.' wordpress-vulnerability-report.json
+    - if [ "0" != "$(cat wordpress-vulnerability-report.json | jq 'first(.[]).vulnerabilities | length')" ]; then echo "Vulnerabilities found!"; exit 1; fi
+  allow_failure:
+    exit_codes:
+      - 255
+  artifacts:
+    when: always
+    paths:
+      - wordpress-vulnerability-report.json
+    reports:
+      dependency_scanning: wordpress-vulnerability-report.json
+
+
+#
+# Grype is a Docker image scanner from Anchore
+#
+# It will find vulnerable software and OS components in the specified container image.
+# As we do not build these images ourselves, the best you can do to remediate is
+# use a different version of the image, and that doens't guarantee all issues will be
+# fixed. But does that matter?
+#
+container_scanning:
+  stage: security
+  needs: [precheck-namespace]
+  # Don't change this...
+  image: ${CI_DEPENDENCY_PROXY_GROUP_IMAGE_PREFIX}/anchore/grype:debug-arm64v8
+  variables:
+    # Grype will use these credentials to access GitLab and save bandwidth on Docker Hub
+    GRYPE_REGISTRY_AUTH_AUTHORITY: $CI_DEPENDENCY_PROXY_SERVER
+    GRYPE_REGISTRY_AUTH_USERNAME: $CI_DEPENDENCY_PROXY_USER
+    GRYPE_REGISTRY_AUTH_PASSWORD: $CI_DEPENDENCY_PROXY_PASSWORD
+  # This creates a set of jobs that run in parallel
+  parallel:
+    matrix:
+      # $SCAN_IMAGE will be set to one of the images from the below list in each job
+      - SCAN_IMAGE:
+          - wordpress:$WORDPRESS_VERSION
+          - mysql:$MYSQL_VERSION
+  script:
+    #
+    # Do a scan of the image
+    #
+    # It outputs to a file in JSON format, but also to console in table format for easy reading
+    - /grype --fail-on high -o json=container-scan-report.json -o table ${CI_DEPENDENCY_PROXY_GROUP_IMAGE_PREFIX}/arm64v8/$SCAN_IMAGE
+  # This uploads the container scan report JSON, so you can download it and examine its details
+  artifacts:
+    when: always
+    paths:
+      - container-scan-report.json
+    reports:
+      container_scanning: container-scan-report.json
+  allow_failure: true
+
+#
+# This is a set of security/integration tests that run on a DEPLOYED system
+#
+# It checks a few known installation/security problems and lets you know about them
+# If you fix them and redeploy, the test might show improvements.
+#
+# Note: DON't change anything in this job itself. You have to change the other YAML
+#       files in this project to effect any change.
+dynamic_test:
+  extends: .kube_setup
+  stage: test
+  needs: ['deploy']
+  image:
+    name: ${CI_REGISTRY}/cp2422/cluster-management/k8s-deployer:latest
+    entrypoint: ['']
+  script:
+    - echo "Running security checks script..."
+    - ./security_checks.sh | tee security-checks-report.txt
+    - echo "Done running security checks script"
+  artifacts:
+    when: always
+    paths:
+      - security-checks-report.txt
+      - ca.crt
+  allow_failure: true
+
+#
+# This is a lot like Qualys SSL Labs (https://www.ssllabs.com/) but as a script
+#
+# It will produce a score relating to the certificate and the TLS configuration
+# Like with dynamic_test, you cannot change anything directly here. Your YAML
+# changes elsewhere may result in this test scoring higher.
+#
+# NOTE: This uses ca.crt from the dynamic_test job, because we don't use an external
+#       CA that is trusted by default. To avoid it failing on those grounds, we
+#       ask it to trust our own self-created CA. This is fine for our purposes.
+testssl:
+  stage: test
+  needs: ['dynamic_test']
+  image:
+    name: ${CI_REGISTRY}/cp2422/cluster-management/testssl.sh:latest
+  script:
+    - testssl.sh --add-ca ca.crt --openssl /usr/bin/openssl --jsonfile testssl-report.json https://${DOMAIN}
+    # Only allow A or B grades (including +/- variants) to pass this stage
+    # We do this by collecting the result grade from the test report and scoring it as a single character...
+    - RESULT=$(jq -r '.[] | select(.id == "overall_grade") | .finding' < testssl-report.json | cut -c1-1)
+    # ...then we test if it's A or B. If it isn't, the test will fail and so will this job!
+    - |
+      [ "$RESULT" = "A" ] || [ "$RESULT" = "B" ]
+  # The test report is stored so you can download it, but the console log is useful too!
+  artifacts:
+    when: always
+    paths:
+      - testssl-report.json
+  allow_failure: true
+
+

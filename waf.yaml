@@ -1,0 +1,59 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: wordpress-tls-secret
+  labels:
+    app: waf
+spec:
+  ports:
+    - port: 8080
+      targetPort: 80
+  selector:
+    app: waf
+    tier: waf
+  type: ClusterIP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: waf
+  labels:
+    app: waf
+spec:
+  selector:
+    matchLabels:
+      app: waf
+      tier: waf
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: waf
+        tier: waf
+    spec:
+      containers:
+      - name: waf
+        image: owasp/modsecurity-crs:3-apache-alpine
+        env:
+        - name: PROXY
+          value: "1"
+        - name: BACKEND
+          value: http://wordpress:8080
+        ports:
+        - containerPort: 80
+          name: waf
+      - name: wordpress-tls-secret
+        image: owasp/modsecurity-crs:3-apache-alpine
+        ports:
+        - containerPort: 443  # Assuming this is the HTTPS port
+        volumeMounts:
+        - name: tls-secret-volume
+          mountPath: "/etc/ssl/certs"  # Update this path based on your requirements
+
+  volumes:
+  - name: tls-secret-volume
+    secret:
+      secretName: wordpress-tls-secret  # Update this secret name based on your requirements
+
+

@@ -1,0 +1,7 @@
+resources:
+  - mysql-deployment.yaml
+  - wordpress-deployment.yaml
+  - traefik-ingress.yaml
+  - pki.yaml
+  - certificate.yaml
+  # - waf.yaml

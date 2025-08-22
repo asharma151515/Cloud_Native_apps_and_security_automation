@@ -1,0 +1,114 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: wordpress-mysql
+  labels:
+    app: wordpress
+spec:
+  ports:
+    - port: 3306
+  selector:
+    app: wordpress
+    tier: mysql
+  type: ClusterIP
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mysql-pv-claim
+  labels:
+    app: wordpress
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 20Gi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mysql-lowmem
+data:
+  lowmem.cnf: |
+    [mysqld]
+    #### These optimize the memory use of MySQL
+    #### http://www.tocker.ca/2014/03/10/configuring-mysql-to-use-minimal-memory.html
+    innodb_buffer_pool_size=5M
+    innodb_log_buffer_size=256K
+    max_connections=10
+    key_buffer_size=8
+    thread_cache_size=0
+    host_cache_size=0
+    innodb_ft_cache_size=1600000
+    innodb_ft_total_cache_size=32000000
+
+    # per thread or per operation settings
+    # Thread stack size limit will make upgrades fail, so don't set this any more
+    # thread_stack=131072
+    sort_buffer_size=32K
+    read_buffer_size=8200
+    read_rnd_buffer_size=8200
+    max_heap_table_size=16K
+    tmp_table_size=1K
+    bulk_insert_buffer_size=0
+    join_buffer_size=128
+    net_buffer_length=1K
+    innodb_sort_buffer_size=64K
+
+    #### from https://mariadb.com/de/node/579
+    performance_schema = off
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: wordpress-mysql
+  labels:
+    app: wordpress
+spec:
+  selector:
+    matchLabels:
+      app: wordpress
+      tier: mysql
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: wordpress
+        tier: mysql
+    spec:
+      #imagePullSecrets:
+      #- name: registry-credentials
+      containers:
+      # NOTE: This environment variable is not handled by kustomize. Instead, CI uses 'sed' to re-write the file beforehand...
+      - image: ${CI_DEPENDENCY_PROXY_GROUP_IMAGE_PREFIX}/arm64v8/mysql:$MYSQL_VERSION
+        name: mysql
+        # We don't use these right now because of https://gitlab.bcyber.online/cp2422/cluster-management/-/issues/6
+        # but may use them again in the future
+        # resources:
+        #   limits:
+        #     memory: 192Mi
+        #   requests:
+        #     memory: 128Mi
+        env:
+        - name: MYSQL_ROOT_PASSWORD
+          value: NotVerySafeReallyIsIt?
+        - name: MYSQL_DATABASE
+          value: wordpress
+        ports:
+        - containerPort: 3306
+          name: mysql
+        volumeMounts:
+        - name: mysql-persistent-storage
+          mountPath: /var/lib/mysql
+        - name: mysql-lowmem-vol
+          mountPath: /etc/mysql/conf.d/lowmem.cnf
+          subPath: lowmem.cnf
+      volumes:
+      - name: mysql-persistent-storage
+        persistentVolumeClaim:
+          claimName: mysql-pv-claim
+      - name: mysql-lowmem-vol
+        configMap:
+          name: mysql-lowmem
